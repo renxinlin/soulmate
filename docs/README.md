@@ -11,9 +11,15 @@
 
 ```
 docs/
-├── README.md          # 本文件
-├── scheduler/         # 调度模块设计（待补充）
-├── emotion/           # 情感模块设计（待补充）
-├── memory/            # 记忆模块设计（待补充）
-└── models/            # 模型模块设计（待补充）
+├── README.md                        # 本文件
+├── scheduler/                       # 调度模块设计（待补充）
+├── emotion/                         # 情感模块设计（待补充）
+├── memory/                          # 记忆模块设计（待补充）
+├── models/                          # 模型模块设计（待补充）
+├── segment_pipeline_design.md       # 实时语音分段（com/robot/segment）
+├── voiceprint_pipeline_design.md    # 声纹链路（早期版本）
+├── multi_speaker_pipeline_design.md # 多人对话链路 v1
+├── multi_speaker_pipeline_requirements.md  # 需求与验收口径
+└── multi_speaker_pipeline_v2.md     # 多人对话链路 v2：数人 / 声纹驱动提取 / 残差开放集
+                                     #   → 实现见 com/robot/talker/（§13 为实测修正）
 ```
