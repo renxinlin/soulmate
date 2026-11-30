@@ -1,77 +1,89 @@
-# talker —— 已知声纹驱动的多人重叠分离 + 开放集识别 + ASR（软件层）
+# talker —— 已知声纹的多人语音提取 + 转写（简版）
 
-目标平台 KICKPI K11C（RK3566，4×A55 + 1 TOPS NPU）。承接 `com.robot.segment.demo3`
-的整句结果，对一段**已知是多人交叉重叠**的音频做：
+输入一段**已知是多人交叉重叠**的语音，先录入过谁的声纹，就只把这些人提取出来并转写；
+没录入过的人**不猜是谁**，只用残差告警说「还有别人」。设计取舍见
+[`docs/multi_speaker_pipeline_v2.md`](../../../docs/multi_speaker_pipeline_v2.md)。
 
-录入声纹 → 声纹驱动提取（exemplar）→ 贴已知身份 → 未解释部分走盲源分离 →
-未知人过反身验证后注入**会话级临时声纹**（`reclaim()` 即删）→ 逐轨 ASR →
-输出带计时与红旗的报告。
+```
+demo3 整句 → ① 模板-NMF 分离 → ② 余弦声纹匹配 → ③ 残差告警 → ④ 逐轨 SenseVoice 转写
+```
 
-设计文档：`docs/multi_speaker_pipeline_v2.md`；实现阶段的实测修正与失效模式见其 **§13**。
+人数只报区间 `[已确认, 已确认 + 1]`：下界是确实认出来的身份数，上界在残差超阈值时 +1。
 
-## 跑起来
+## 新增了哪些模型
+
+| 环节 | 模型 / 算法 | 状态 | 说明 |
+|---|---|---|---|
+| **声纹（新增）** | `iic/speech_campplus_sv_zh-cn_16k-common`（CAM++ 说话人向量） | **新增**，未运行验证 | 新增 `CamPlusBackend`；funasr `AutoModel` 直接吃 float32 波形，取 `spk_embedding` |
+| **ASR（新增适配器）** | `iic/SenseVoiceSmall`（`language="auto"`、`use_itn=True`） | **新增**，未运行验证 | 新增 `SenseVoiceBackend`，写法与 `com/robot/models/asr/asr.py` 一致 |
+| 分段 VAD | `iic/speech_fsmn_vad_zh-cn-16k-common-pytorch` | **复用，未新增** | 不重复加载：直接消费 demo3 已切好的整句（`manifest.jsonl`） |
+| 分离 | **无神经模型**：录入平均幅度谱当固定字典 + KL-NMF 只解激活 + 幂 2 Wiener 掩码 | 已自检 | `TemplateSeparator`，纯 numpy/scipy，无权重 |
+| 兜底声纹 | `StatsVoiceprint`（48 log 频带能量均值/方差，96 维） | 仅自检 | **身份结论不可对外**，只为没装 funasr 时跑通链路 |
+
+> 诚实声明：`CamPlusBackend`、`SenseVoiceBackend` 在开发沙箱（无 funasr）里**一次都没跑过**；
+> 下面所有精度/耗时数字都来自合成类语音 + 兜底声纹，不是真人录音，也不是 RK3566 板端数据。
+
+## 用法
 
 ```bash
-# 自检（仓库根目录）
-python -m unittest com.robot.talker.test_talker -v
+# 录入一段干净语音（wav 或 demo3 单句目录）
+python -m com.robot.talker.demo enroll --id zhangsan --wav /data/zs.wav --db /data/voices
 
-# 合成信号自检：链路通不通、每步多少毫秒
-python -m com.robot.talker.demo selftest --speakers 3 --enroll 2 --out /tmp/talker
+# 跑 demo3 的整句输出（--utt-out 目录；可加 --tag 只看某路）
+python -m com.robot.talker.demo run --audio /data/utt-out --db /data/voices \
+    --trim --dump /data/talker_out
 
-# 录入一个人的干净语音
-python -m com.robot.talker.demo enroll --id zhangsan --wav /path/zs.wav --db /data/voices
-
-# 跑 demo3 的整句输出；板上真模型：--vp campplus --asr funasr
-python -m com.robot.talker.demo run --audio /path/utt-out --db /data/voices \
-    --vp campplus --asr funasr --trim --out /tmp/talker
+# 开发机没装 funasr：只验链路、耗时，不产生身份/文本结论
+python -m com.robot.talker.demo run --audio /data/utt-out --vp stats --asr null
 ```
 
-`--audio` 给 `demo3 --utt-out` 的目录、某个 tag 子目录，或单个 wav 都行。
+常用参数：`--iters 30`（NMF 迭代）`--mask-power 2.0` `--match 0.45`（CAM++ 余弦阈值，
+`--vp stats` 时要 `0.90`）`--residual-min 0.20` `--max-seg 8000`。
 
-## 文件与职责（每层一个接口，换模型不动上层）
+报告 `TalkerReport.explain()` 每轨一行：段号、身份（或「未验证」）、余弦分、能量份额、
+活动时长、ASR 文本；末尾附红旗：
 
-| 文件 | 抽象 | 实现 |
-|---|---|---|
-| `audio.py` | `Pcm` / `Stft` / `si_sdr` / `mel_bank` | 纯 numpy+scipy，16 kHz 口径 |
-| `voiceprint.py` | `IVoiceprintBackend` | `StatsVoiceprint`（兜底，不可用于精度结论）/ `OnnxVoiceprintBackend` / `CamPlusBackend` + `VoiceprintStore`（npz + index.json，`model_id` 版本闸门）+ `SpectralTemplate`（分离用的谱模板） |
-| `separate.py` | `ISeparator.separate/unexplained/share_of` | `NmfSeparator("exemplar")` 声纹驱动（字典列钉在录入模板上，只解激活 H）；`NmfSeparator("blind")` 盲源分离；`OnnxTargetExtractor` 真 TSE 权重插槽；`PassthroughSeparator` 降级态 |
-| `matcher.py` | `SpeakerMatcher.assign/consider_unknown` | 一对一最优分配（Hungarian）+ 歧义否决；`TemporaryRegistry` 临时声纹生命周期 |
-| `pipeline.py` | `TalkerPipeline.run/enroll/warmup/reclaim` | 编排 + 分段 + 计时 + 红旗 + `TalkerReport.explain()` |
-| `asr.py` | `IAsrBackend` | `NullAsrBackend` / `OnnxAsrBackend`(CTC 贪心) / `FunAsrBackend`（`iic/SenseVoiceSmall`，同 `com/robot/models/asr`）+ `clip_by_activity` |
-| `source.py` | `ISource.read/chunks/utterances/hint_segments` | `WavFileSource` / `WavDirSource` / `PcmSource` / **`Demo3Source`** |
+| flag | 含义 |
+|---|---|
+| `unexplained_present` | 残差超阈值：有未录入的人在场（**只告警，不建临时身份**） |
+| `empty_voiceprint_store` | 库为空，全部按未验证处理 |
+| `identity_backend_untrusted` | 用的兜底声纹，身份结论不可对外 |
+| `asr_not_transcribing` | ASR 是空实现 |
+| `rtf_over_budget` / `asr_rtf_over_budget` | 整体 / 单轨 ASR 超时延预算 |
+| `upstream_utterance_skipped` | 上游把若干整句标为不可用 |
 
-## 和 demo3 的接缝（已按真实落盘形态绑定）
+## 文件
 
-`com/robot/segment/collector.py::UtteranceWriter` 写出的就是这里吃的东西：
+| 文件 | 职责 |
+|---|---|
+| `audio.py` | `Pcm`、WAV 读写、`Stft`、`energy_spans` |
+| `voiceprint.py` | `IVoiceprintBackend` → CAM++ / 兜底；谱模板；`VoiceprintStore`（npz + `model_id` 版本闸门） |
+| `separate.py` | `TemplateSeparator.separate(mix, cues) -> (tracks, residual)` |
+| `asr.py` | `IAsrBackend` → SenseVoice / Null |
+| `source.py` | `ISource` → `Demo3Source` / `WavFileSource` / `PcmSource` |
+| `pipeline.py` | `TalkerPipeline.enroll / warmup / run`；`TalkerReport` |
+| `demo.py` | 命令行 `enroll` / `run` |
+| `test_talker.py` | 17 项自检（`python -m unittest com.robot.talker.test_talker -v`） |
 
-```
-<utt-out>/<tag>/utt000042_1200-4350_SILENCE.wav        整句（含 pre/post_roll 与补零空洞）
-<utt-out>/<tag>/utt000042_1200-4350_SILENCE_trim.wav  裁到语音（+pad_ms）
-<utt-out>/<tag>/manifest.jsonl                         一句一行，含逐帧 frames
-```
+与 demo3 的接缝：`Demo3Source` 读 `manifest.jsonl`（`tag/utterance_id/files.full|trim`），按
+`start_ms/end_ms` 取段；`suspect` 或 `usable_for.asr != "ok"` 的整句跳过并在报告里计数；
+没有清单时退化为文件名 `utt000042_1200-4350_SILENCE.wav` 解析或整目录 `*.wav`。
 
-* **分段直接用它**：`pipeline` 优先用 `src.utterances()` 的整句（VAD 边界、`close_reason`、
-  `hole_ms` 都在清单里），自己那套能量断句只作为没有清单时的兜底。
-* **不重定义可用性**：`Demo3Utterance.usable` 照抄 `suspect` / `usable_for["asr"]`，
-  不为 ok 的整句丢掉并计入 `upstream_utterance_skipped` 红旗，不静默少处理。
-* **活动线** = `in_speech and not zeroed`，栅格 = `--utt-frame-ms`（默认 32）。补零段不是真声音。
-* 清单路径按 `join(out_dir, tag, stem)` 写，`out_dir` 可能是当时的相对路径，
-  所以 `_resolve` 依次试 cwd / `--audio` / `--audio/<tag>` 三个根；半行 JSON 跳过并计数。
+## 沙箱实测（合成谐波语音，x86，**非板端、非真人**）
 
-## 实测数字（合成类语音 + StatsVoiceprint，x86 沙箱）
+| 指标 | 数值 |
+|---|---|
+| 两路分离后与各自源信号相关 | 0.913 / 0.930；两轨之和≈混合（相对误差 <6%） |
+| 残差（总变差 TV） | 覆盖齐全 **0.105**；缺一人 **0.253**（阈值 0.20） |
+| 端到端 | 2 s 混合 2 段 → 全链路 RTF ≈0.006（无神经模型、ASR 为空实现） |
+| 匹配 | 同人 cos 1.00 / 0.99；库里没有的人最高 0.81 < 0.90，保持未验证 |
 
-只证明**机制方向正确、耗时可测**，不是真实语音精度，也不是板端性能。
+TV 残差定义为 `Σ|V − GH| / (2ΣV)`（只用有声帧）；不用 `1 − ΣGH/ΣV`，后者在这个拟合下恒 ≈0、无判别力。
+`residual_min=0.20` 与两个余弦阈值都必须在真人录音、板端重标定后再用。
 
-* exemplar 分支平均 SI-SDRi（库覆盖齐全）：2 人 +9.8 dB、3 人 +4.8 dB、4 人 +4.0 dB；
-  路级 86/90 为正（每档 10 组混合）。
-* 库**缺**一个人时，缺失者的能源会被最近的模板抢走 ⇒ 该路 SI-SDR 反而低于混合基线。
-  这就是「人数只能出区间、必须有开放集」的实测依据。
-* 带域残差：覆盖齐全 0.17~0.25，缺一人 0.24~0.43 ⇒ `unexplained_min=0.28`。
-* 单趟分离 18 ms / 5.3 s 音频（RTF 0.003）；整链路 107~146 ms / 段（RTF 0.02）。
-* 时域相减不可用作残差：只剩 iSTFT 重构误差（相对 RMS 0.036），缺不缺人是同一个数。
+## 已知边界
 
-## 未实测（接上即用，上层不动）
-
-`CamPlusBackend`（无 modelscope）、`OnnxVoiceprintBackend` / `OnnxTargetExtractor` /
-`OnnxAsrBackend`（无权重）、`FunAsrBackend`（无 funasr）。这几个适配器是按接口契约写的，
-**没跑过就是没跑过**，上板第一件事是拿真录音把它们逐个验一遍。
+- 只处理**已录入**的人；没录入的人只体现在残差告警里，**没有自己的分离轨、也不会被单独转写**，其语音会残留在谱形最接近的已录入轨中。
+- 完全重叠的两路人声，分离质量取决于两人谱模板差异；谱形接近时份额会互相渗透。
+- 单段上限 8 s（`max_segment_ms`），超长整句会被切段，跨段身份只靠「一段一人」约束，不做跨段跟踪。
+- CAM++ / SenseVoice 未在沙箱运行；板端部署前先跑 `demo.py enroll` + `run` 各一次并核对 RTF。

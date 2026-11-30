@@ -1,14 +1,13 @@
 # -*- coding: utf-8 -*-
-"""``com.robot.talker`` 的自检（对应 docs/multi_speaker_pipeline_v2.md 的验收口径）。
+"""``com.robot.talker`` 自检。
 
 运行方式（仓库根目录）::
 
     python -m unittest com.robot.talker.test_talker -v
-    python com/robot/talker/test_talker.py            # 亦可独立运行
+    python com/robot/talker/test_talker.py
 
-覆盖的是**链路正确性**（接口契约、不变量、降级行为），不是真实语音精度：
-合成类语音 + ``StatsVoiceprint`` ⇒ 身份层的绝对数值没有对外意义，只验证判据方向正确。
-真实精度必须上板用真人录音 + 真声纹/ASR 模型复测（见 readme 的「未验证清单」）。
+合成类语音（谐波 + 音节包络）+ ``StatsVoiceprint`` 兜底 ⇒ 验证的是**判据方向与链路正确性**，
+不是真实语音精度。真实精度必须上板用真人录音 + CAM++ / SenseVoice 复测。
 """
 from __future__ import annotations
 
@@ -20,385 +19,249 @@ import unittest
 
 import numpy as np
 
-if __package__:                                # 作为包运行
-    from . import synth
-    from .asr import clip_by_activity
-    from .audio import TARGET_SR, Pcm, Stft, save_wav, si_sdr
-    from .matcher import MatcherConfig, SpeakerMatcher
-    from .pipeline import TalkerConfig, TalkerPipeline, split_segments
-    from .separate import NmfSeparator, _masks
-    from .source import Demo3Source, PcmSource
+if __package__:
+    from .audio import TARGET_SR, Pcm, Stft, load_wav, save_wav
+    from .pipeline import TalkerConfig, TalkerPipeline
+    from .separate import TemplateSeparator
+    from .source import Demo3Source, PcmSource, Utterance
     from .voiceprint import (SpectralTemplate, SpeakerRecord, StatsVoiceprint,
                              VoiceprintStore)
-else:                                          # 当脚本直接跑：补仓库根目录
+else:
     sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..")))
-    from com.robot.talker import synth
-    from com.robot.talker.asr import clip_by_activity
-    from com.robot.talker.audio import TARGET_SR, Pcm, Stft, save_wav, si_sdr
-    from com.robot.talker.matcher import MatcherConfig, SpeakerMatcher
-    from com.robot.talker.pipeline import TalkerConfig, TalkerPipeline, split_segments
-    from com.robot.talker.separate import NmfSeparator, _masks
-    from com.robot.talker.source import Demo3Source, PcmSource
+    from com.robot.talker.audio import TARGET_SR, Pcm, Stft, load_wav, save_wav
+    from com.robot.talker.pipeline import TalkerConfig, TalkerPipeline
+    from com.robot.talker.separate import TemplateSeparator
+    from com.robot.talker.source import Demo3Source, PcmSource, Utterance
     from com.robot.talker.voiceprint import (SpectralTemplate, SpeakerRecord, StatsVoiceprint,
                                              VoiceprintStore)
 
 STFT = Stft()
 VP = StatsVoiceprint()
-OFFS = (0.0, 0.4, 0.8, 1.2)
+STATS_THRESHOLD = 0.90          # 兜底声纹的余弦分布与 CAM++ 不同，阈值必须分开
 
 
-def fixture(n=3, seconds=2.5, seed=3):
-    claims, _ = synth.make_talkers(n, seconds, seed=seed)
-    return claims, OFFS[:n], synth.mix(claims, [0.9] * n, OFFS[:n])
+def voice(f0: float, secs: float = 2.0, seed: int = 0, f1: float = 700,
+          f2: float = 1200) -> np.ndarray:
+    """谐波堆 + 共振峰包络 + 3.1 Hz 音节门控：两个人的谱形状差异明显。"""
+    rng = np.random.default_rng(seed)
+    t = np.arange(int(secs * TARGET_SR)) / TARGET_SR
+    y = np.zeros_like(t)
+    for k in range(1, int(4000 / f0) + 1):
+        f = k * f0
+        a = 1.0 / (1 + ((f - f1) / 300) ** 2) + 0.6 / (1 + ((f - f2) / 500) ** 2) + 0.15
+        y += a * np.sin(2 * np.pi * f * t + rng.uniform(0, 6.28))
+    y *= 0.5 + 0.5 * np.sin(2 * np.pi * 3.1 * t) ** 2
+    return (0.3 * y / np.max(np.abs(y))).astype(np.float32)
 
 
-def records(claims, idx):
-    recs = []
-    for i in idx:
-        p = Pcm(claims[i][None], TARGET_SR)
-        recs.append(SpeakerRecord(f"spk{i}", VP.embed(p),
-                                  SpectralTemplate.from_pcm(p, STFT).values, p.duration_ms))
-    return recs
+def fixture(seed: int = 1):
+    a = voice(110, seed=seed, f1=650, f2=1100)
+    b = voice(200, seed=seed + 1, f1=900, f2=1800)
+    c = voice(150, seed=seed + 4, f1=500, f2=2400)
+    mix = a + 0.9 * b
+    mix = (0.7 * mix / np.max(np.abs(mix))).astype(np.float32)
+    return a, b, c, mix
 
 
-def _sep(mode, iters=80, k=4):
-    return NmfSeparator(STFT, mode, iters, k)
+def cue(name: str, y: np.ndarray) -> SpeakerRecord:
+    p = Pcm(y[None], TARGET_SR)
+    return SpeakerRecord(name, VP.embed(p), SpectralTemplate.from_pcm(p, STFT).values,
+                         p.duration_ms)
 
 
-def _gains(n, seed):
-    claims, offs, mix = fixture(n, seed=seed)
-    y = mix.samples[0]
-    out = _sep("exemplar").separate(mix, records(claims, range(n)))
-    return [si_sdr(synth.padded(claims[i], offs[i], len(y)), s.samples)
-            - si_sdr(synth.padded(claims[i], offs[i], len(y)), y) for i, s in enumerate(out)]
+def source(mix: np.ndarray, parts: int = 1) -> PcmSource:
+    pcm = Pcm(mix[None], TARGET_SR)
+    step = len(mix) // parts
+    utts = [Utterance("spkA", i + 1, Pcm(mix[i * step:(i + 1) * step][None], TARGET_SR),
+                      i * step * 1000 // TARGET_SR, (i + 1) * step * 1000 // TARGET_SR)
+            for i in range(parts)]
+    return PcmSource(pcm, "mix", utts)
 
 
-def _pipe(**kw):
-    cfg = TalkerConfig(vp_backend="stats", asr_backend="null", nmf_iters=60,
-                       max_segment_ms=6000, **kw)
-    return TalkerPipeline(cfg)
+def pipe(enroll=(), threshold: float = STATS_THRESHOLD, **kw) -> TalkerPipeline:
+    p = TalkerPipeline(TalkerConfig(vp_backend="stats", asr_backend="null",
+                                    match_threshold=threshold, **kw))
+    for name, y in enroll:
+        p.enroll(name, Pcm(y[None], TARGET_SR))
+    return p
 
 
-def _src(pcm):
-    return PcmSource(pcm, "test")
-
-
-class _OtherBackend(StatsVoiceprint):
-    @property
-    def model_id(self):
-        return "other-model"
-
-
-# ---- 音频底座 -----------------------------------------------------------
 class TestAudio(unittest.TestCase):
+    def test_wav_roundtrip_and_resample(self):
+        d = tempfile.mkdtemp()
+        y = voice(110, 0.5)
+        save_wav(os.path.join(d, "a.wav"), Pcm(y[None], TARGET_SR))
+        back = load_wav(os.path.join(d, "a.wav"))
+        self.assertEqual(back.sample_rate, TARGET_SR)
+        self.assertGreater(np.corrcoef(y, back.samples[0])[0, 1], 0.999)
+        up = Pcm(y[None], 8000).resample(TARGET_SR)
+        self.assertEqual(up.samples.shape[1], 2 * len(y))       # 时长守恒，点数翻倍
+
     def test_stft_roundtrip(self):
-        y = fixture()[2].samples[0]
-        self.assertGreater(np.corrcoef(y, STFT.inverse(STFT.forward(y), len(y)))[0, 1], 0.98)
-
-    def test_wiener_partition_is_normalized_in_spectral_domain(self):
-        """INV：掩码在成分维上归一 ⇒ 时域相减只剩 iSTFT 的重构误差，残差只能在谱域量。"""
-        claims, _, mix = fixture(2)
-        y = mix.samples[0]
-        spec = STFT.forward(y)
-        v = (np.abs(spec) ** 2).astype(np.float64)
-        sep = _sep("exemplar")
-        g = sep._templates(records(claims, (0, 1)))
-        mb = _masks(g[:, :, None] * sep._solve_h(sep.bank @ v, g, sep.n_iters)[None, :, :],
-                    sep.bank @ v, 1.0)
-        m = sep._to_bins(mb, v.shape[0], g.shape[1])        # 带域 → 细 bin，仍按成分维归一
-        self.assertLess(np.abs(m.sum(axis=1) - 1.0).max(), 1e-6)
-        tot_spec = (m * spec[:, None, :]).sum(1)            # ⇒ 各轨谱之和就是混合谱
-        self.assertLess(np.linalg.norm(tot_spec - spec) / np.linalg.norm(spec), 1e-6)
-        tot = np.sum([s.samples[:len(y)]
-                      for s in sep.separate(mix, records(claims, (0, 1)))], axis=0)
-        err = np.sqrt(((tot - y) ** 2).mean()) / np.sqrt((y ** 2).mean())
-        self.assertLess(err, 0.06, err)     # 剩下的是 iSTFT 重构误差，与「缺人」无关
-
-    def test_clip_by_activity_trims_silence(self):
-        y = fixture(1)[2].samples[0]
-        act = np.zeros(STFT.forward(y).shape[1], np.uint8)
-        act[10:40] = 1
-        clipped = clip_by_activity(Pcm(y[None], TARGET_SR), act, hop_ms=16.0)
-        self.assertLess(clipped.duration_ms, 1000.0 * len(y) / TARGET_SR)
+        y = voice(110, 1.0)
+        self.assertGreater(np.corrcoef(y, STFT.inverse(STFT.forward(y), len(y)))[0, 1], 0.999)
 
 
-# ---- 分离质量（合成信号）-------------------------------------------------
 class TestSeparation(unittest.TestCase):
-    def test_exemplar_gain_positive_when_library_covers(self):
-        """库覆盖全部说话人 ⇒ 平均 SI-SDRi 为正（合成夹具，量级不对外）。
+    def test_masks_partition_and_tracks_sum_to_mix(self):
+        a, b, _, mix = fixture()
+        sep = TemplateSeparator(STFT)
+        g = np.stack([cue("A", a).template, cue("B", b).template], 1).astype(np.float64)
+        h = sep._fit(np.abs(STFT.forward(mix)), g)
+        masks = sep._masks(g[:, :, None] * h[None])
+        self.assertLess(np.abs(masks.sum(axis=0) - 1.0).max(), 1e-6)
+        tracks, _ = sep.separate(Pcm(mix[None], TARGET_SR), [cue("A", a), cue("B", b)])
+        tot = sum(t.samples[:len(mix)] for t in tracks)
+        err = np.sqrt(((tot - mix) ** 2).mean()) / np.sqrt((mix ** 2).mean())
+        self.assertLess(err, 0.06, err)          # 只剩 iSTFT 重构误差
 
-        两人重叠时每一路都必须有增益；三人时只要求平均为正——音色撞车的模板会把某一路
-        抢没，这正是设计上「人数只能是区间、必须有开放集」的原因。
-        """
-        for n, every_route in ((2, True), (3, False)):
-            gains = [g for seed in (1, 2, 3, 7, 13) for g in _gains(n, seed)]
-            self.assertGreater(float(np.mean(gains)), 2.0, (n, round(float(np.mean(gains)), 2)))
-            if every_route:
-                self.assertGreater(min(gains), 0, (n, min(gains)))
+    def test_each_track_follows_its_source(self):
+        a, b, _, mix = fixture()
+        tracks, _ = TemplateSeparator(STFT).separate(
+            Pcm(mix[None], TARGET_SR), [cue("A", a), cue("B", b)])
+        self.assertEqual([t.speaker_id for t in tracks], ["A", "B"])
+        corr = [np.corrcoef(t.samples[:len(mix)], ref)[0, 1]
+                for t, ref in zip(tracks, (a, b))]
+        self.assertGreater(corr[0], 0.8, corr)
+        self.assertGreater(corr[1], 0.8, corr)
 
-    def test_missing_speaker_shows_up_as_unexplained(self):
-        claims, _, mix = fixture(3)
-        sep = _sep("exemplar")
-        full = sep.unexplained(mix, records(claims, (0, 1, 2)))
-        part = sep.unexplained(mix, records(claims, (0, 1)))
-        self.assertGreater(part, full)
-        self.assertGreater(part, 0.2, (full, part))
-
-    def test_blind_components_are_all_active(self):
-        _, _, mix = fixture(3)
-        out = _sep("blind", k=3).separate(mix, [])
-        self.assertEqual(len(out), 3)
-        self.assertTrue(all(s.activity.sum() > 0 for s in out))
-
-
-# ---- 匹配层 -------------------------------------------------------------
-class TestMatcher(unittest.TestCase):
-    def test_optimal_assignment_pairs_both_when_greedy_would_veto(self):
-        """2×2 接近分数下，最优分配应贴对两个；贪心+否决只会贴一个。"""
-        claims, _, mix = fixture(2)
-        recs = records(claims, (0, 1))
-        store = VoiceprintStore(VP, STFT)
-        for r in recs:
-            store.records[r.speaker_id] = r
-        srcs = _sep("exemplar").separate(mix, recs)
-        m = SpeakerMatcher(store, MatcherConfig(match_threshold=0.4, ambiguous_margin=0.05))
-        self.assertEqual([x.speaker_id for x in m.assign(srcs, VP.embed)], ["spk0", "spk1"])
-
-    def test_unmatched_source_is_not_forced_to_an_identity(self):
-        claims, _, mix = fixture(2)
-        store = VoiceprintStore(VP, STFT)
-        store.records["x"] = records(claims, (0,))[0]
-        src = _sep("blind", k=2).separate(mix, [])[1]
-        m = SpeakerMatcher(store, MatcherConfig(match_threshold=0.99)).assign([src], VP.embed)[0]
-        self.assertIsNone(m.speaker_id)
-        self.assertIn(m.decision, ("unknown", "low_quality"))
+    def test_residual_flags_missing_speaker(self):
+        """覆盖齐全时未解释低；缺一个人时明显升高 —— 这就是「还有别人」的唯一依据。"""
+        a, b, _, mix = fixture()
+        sep = TemplateSeparator(STFT)
+        pcm = Pcm(mix[None], TARGET_SR)
+        _, full = sep.separate(pcm, [cue("A", a), cue("B", b)])
+        _, part = sep.separate(pcm, [cue("A", a)])
+        self.assertLess(full, 0.15, full)
+        self.assertGreater(part, 0.20, part)
+        self.assertGreater(part - full, 0.08)
 
 
-# ---- 编排层 -------------------------------------------------------------
-class TestPipeline(unittest.TestCase):
-    def test_reports_known_and_temporary_identities(self):
-        """三人重叠只录了两人：已知的照贴，第三个必须留下痕迹（临时身份或未验证开放集）。"""
-        claims, _, mix = fixture(3)
-        pipe = _pipe()
-        for i in (0, 1):
-            pipe.enroll(f"spk{i}", Pcm(claims[i][None], TARGET_SR))
-        rep = pipe.run(_src(mix))
-        ids = {t.speaker_id for t in rep.tracks if t.speaker_id}
-        self.assertTrue({"spk0", "spk1"} <= ids, rep.explain())
-        self.assertLessEqual(2, rep.n_low)                     # 区间不许自相矛盾
-        self.assertLessEqual(rep.n_low, rep.n_high, rep.people)
-        self.assertTrue(rep.n_high >= 3 or rep.unexplained >= 0.28, rep.explain())
-        temp = [t for t in rep.tracks if str(t.speaker_id or "").startswith("tmp_")]
-        self.assertTrue(temp or rep.flags.get("open_set_unverified"), rep.explain())
-        self.assertTrue(all(t.speakable for t in rep.tracks if t.known))  # INV-07 只管指代
-
-    def test_count_interval_never_contradicts_itself(self):
-        """空库 / 半覆盖 / 全覆盖都不许报出 n_low > n_high 这种自相矛盾的区间。"""
-        for n, enroll in ((2, 0), (2, 1), (3, 2), (3, 3), (4, 2)):
-            claims, _, mix = fixture(n)
-            pipe = _pipe()
-            for i in range(enroll):
-                pipe.enroll(f"spk{i}", Pcm(claims[i][None], TARGET_SR))
-            rep = pipe.run(_src(mix))
-            self.assertTrue(rep.tracks and rep.wall_ms > 0, (n, enroll))
-            self.assertLessEqual(rep.n_low, rep.n_high, (n, enroll, rep.people))
-
-    def test_reclaim_kills_temporary_identities(self):
-        claims, _, mix = fixture(3)
-        pipe = _pipe()
-        for i in (0, 1):
-            pipe.enroll(f"spk{i}", Pcm(claims[i][None], TARGET_SR))
-        rep = pipe.run(_src(mix))
-        n = len(pipe.registry.records)
-        # 建了临时身份，或者明确报「验不过所以不建」——不许既不建也不说
-        self.assertTrue(n or rep.flags.get("open_set_unverified"), rep.explain())
-        summary = pipe.reclaim()
-        self.assertEqual(summary["created"], n)
-        self.assertFalse(pipe.registry.records)
-        self.assertFalse([r for r in pipe.store.records if r.startswith("tmp_")])
-        self.assertEqual(pipe.run(_src(mix)).session["prev_reclaimed"], n)  # 会话之间不串味
-
-    def test_flags_mark_untrusted_backends(self):
-        claims, _, mix = fixture(2)
-        pipe = _pipe()
-        pipe.enroll("spk0", Pcm(claims[0][None], TARGET_SR))
-        rep = pipe.run(_src(mix))
-        self.assertIn("identity_backend_untrusted", rep.flags)
-        self.assertIn("asr_not_transcribing", rep.flags)
-
-    def test_empty_store_still_produces_tracks(self):
-        _, _, mix = fixture(2)
-        rep = _pipe().run(_src(mix))
-        self.assertTrue(rep.tracks)
-        self.assertEqual(rep.unexplained, 1.0)
-        self.assertIn("empty_voiceprint_store", rep.flags)
-
-    def test_rtf_is_measured_and_reported(self):
-        _, _, mix = fixture(3)
-        pipe = _pipe()
-        pipe.warmup()
-        rep = pipe.run(_src(mix))
-        self.assertTrue(rep.timings)
-        self.assertGreater(rep.wall_ms, 0)
-        self.assertLess(rep.rtf, 1.0, rep.timings)
-
-    def test_no_separation_degrade_path(self):
-        claims, _, mix = fixture(2)
-        pipe = _pipe(degrade_no_separation=True)
-        pipe.enroll("spk0", Pcm(claims[0][None], TARGET_SR))
-        rep = pipe.run(_src(mix))
-        self.assertEqual([t.method for t in rep.tracks if t.speaker_id], ["none"])
-
-
-# ---- 输入层：demo3 的真实落盘形态 ---------------------------------------
-def _demo3_dir(with_tag=True, usable=None, frames=True, relative=True):
-    """造一份和 ``collector.UtteranceWriter`` 同构的输出目录，返回 (路径, 混合)。"""
-    d = tempfile.mkdtemp()
-    claims, _, mix = fixture(2)
-    sub = os.path.join(d, "spkA") if with_tag else d
-    os.makedirs(sub, exist_ok=True)
-    per = len(mix.samples[0]) // 2
-    recs = []
-    for i, (a, b) in enumerate([(0, per), (per, len(mix.samples[0]))]):
-        y = mix.samples[0][a:b]
-        stem = "utt%06d_%d-%d_%s" % (i + 1, a * 1000 // TARGET_SR, b * 1000 // TARGET_SR, "SILENCE")
-        full = os.path.join(sub, stem + ".wav")
-        save_wav(full, Pcm(y[None], TARGET_SR))
-        trim = os.path.join(sub, stem + "_trim.wav")
-        save_wav(trim, Pcm(y[None][:, per // 4:], TARGET_SR))
-        n_frames = int(1000.0 * len(y) / TARGET_SR / 32)
-        rec = {"tag": "spkA" if with_tag else "", "utterance_id": i + 1,
-               "start_ms": a * 1000 // TARGET_SR, "end_ms": b * 1000 // TARGET_SR,
-               "duration_ms": round(1000.0 * len(y) / TARGET_SR), "n_samples": len(y),
-               "sample_rate": TARGET_SR, "complete": True, "aborted": False,
-               "close_reason": "SILENCE", "contiguous": True, "hole_ms": 0, "holes": [],
-               "speech_span_ms": [64, round(1000.0 * len(y) / TARGET_SR) - 64],
-               "speech_spans_ms": [[64, round(1000.0 * len(y) / TARGET_SR) - 64]],
-               "has_preview": False, "parts": [], "trim_samples": per // 4,
-               "files": {"full": _rel(full, d, relative), "trim": _rel(trim, d, relative)}}
-        if frames:
-            rec["frames"] = [{"i": k, "start_ms": k * 32, "end_ms": (k + 1) * 32,
-                              "rms_db": -20.0, "peak_db": -6.0, "in_speech": 2 <= k < n_frames - 1,
-                              "zeroed": k == n_frames - 3} for k in range(n_frames)]
-        if usable is not None:
-            rec["suspect"] = not usable
-            rec["usable_for"] = {"asr": "ok" if usable else "empty"}
-        recs.append(rec)
-    with open(os.path.join(sub, "manifest.jsonl"), "w", encoding="utf-8") as fh:
-        for r in recs:
-            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
-        fh.write('{"utterance_id": 99, "files": {"full": "half-written\n')  # 半行要能跳过
-        if with_tag:
-            ghost = {"tag": "spkA", "utterance_id": 3, "sample_rate": TARGET_SR,
-                     "speech_span_ms": [0, 500],
-                     "files": {"full": os.path.join(sub, "utt000003_0-500_OPEN.wav")}}
-            ghost["files"]["full"] = _rel(ghost["files"]["full"], d, relative)
-            fh.write(json.dumps(ghost, ensure_ascii=False) + "\n")
-    return d, mix, recs
-
-
-def _rel(p, root, relative):
-    return os.path.relpath(p, root) if relative else p
-
-
-class TestSource(unittest.TestCase):
-    def test_demo3_manifest_utterances(self):
-        """真实清单形态：tag 子目录 + utt%06d_*.wav + _trim.wav + manifest.jsonl。"""
-        d, mix, _ = _demo3_dir()
-        src = Demo3Source(d, tag="spkA")
-        utts = src.utterances()
-        self.assertEqual(len(utts), 2, src.bad_records)
-        self.assertEqual([u.utterance_id for u in utts], [1, 2])
-        self.assertEqual([u.tag for u in utts], ["spkA", "spkA"])
-        self.assertEqual(src.bad_records, 1)                     # 半行不算崩
-        self.assertAlmostEqual(src.read().duration_ms, mix.duration_ms, delta=60)
-        self.assertTrue(all(u.speech_span_ms[0] == 64 for u in utts))
-
-    def test_demo3_activity_excludes_zeroed(self):
-        d, _, _ = _demo3_dir()
-        u = Demo3Source(d).utterances()[0]
-        self.assertEqual(u.frame_ms, 32.0)
-        self.assertTrue(u.activity.any())
-        self.assertEqual(u.activity[-1], 0)                      # 尾部帧不在语音里
-
-    def test_demo3_trim_and_unusable(self):
-        d, _, _ = _demo3_dir(usable=False)
-        src = Demo3Source(d)
-        self.assertEqual(src.utterances(), [])                   # 上游说不能用就不处理
-        self.assertEqual(src.skipped_unusable, 2)
-        self.assertRaises(ValueError, src.read)
-        self.assertEqual(len(Demo3Source(d, skip_unusable=False).utterances()), 2)
-
-    def test_demo3_without_manifest_falls_back_to_filenames(self):
-        """没清单时按 ``utt000042_1200-4350_SILENCE.wav`` 的命名补元数据，不猜采样率。"""
+class TestStore(unittest.TestCase):
+    def test_roundtrip_and_version_guard(self):
         d = tempfile.mkdtemp()
-        mix = fixture(2)[2]
-        save_wav(os.path.join(d, "utt000042_1200-4350_SILENCE.wav"), mix)
-        u = Demo3Source(d).utterances()[0]
-        self.assertEqual((u.utterance_id, u.start_ms, u.end_ms), (42, 1200, 4350))
-        self.assertEqual(u.meta["close_reason"], "SILENCE")
-        self.assertEqual(u.activity.size, 0)                     # 没逐帧细节就别编活动线
-
-    def test_demo3_absolute_paths_in_manifest(self):
-        d, _, _ = _demo3_dir(usable=None, frames=False, relative=False)
-        self.assertEqual(len(Demo3Source(d).utterances()), 2)
-
-    def test_pipeline_segments_from_upstream_utterances(self):
-        """有整句就用整句，不再自己能量断句；不可用的整句要亮红旗而不是静默少处理。"""
-        d, _, _ = _demo3_dir(frames=False)
-        pipe = _pipe()
-        claims = fixture(2)[0]
-        for i in (0, 1):
-            pipe.enroll(f"spk{i}", Pcm(claims[i][None], TARGET_SR))
-        rep = pipe.run(Demo3Source(d))
-        self.assertEqual(rep.segments, 2, rep.segments)
-        self.assertNotIn("upstream_utterance_skipped", rep.flags)
-
-    def test_pipeline_counts_skipped_utterances(self):
-        d = tempfile.mkdtemp()
-        sub = os.path.join(d, "spkA")
-        os.makedirs(sub)
-        mix = fixture(2)[2]
-        per = len(mix.samples[0]) // 2
-        for i, (a, b) in enumerate([(0, per), (per, 2 * per)]):
-            y = mix.samples[0][a:b]
-            stem = "utt%06d_0-0_SILENCE" % (i + 1)
-            save_wav(os.path.join(sub, stem + ".wav"), Pcm(y[None], TARGET_SR))
-            with open(os.path.join(sub, "manifest.jsonl"), "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"tag": "spkA", "utterance_id": i + 1, "sample_rate": 16000,
-                                     "speech_span_ms": [0, 500], "suspect": i == 0,
-                                     "usable_for": {"asr": "empty"} if i == 0 else {"asr": "ok"},
-                                     "files": {"full": stem + ".wav"}}) + "\n")
-        pipe = _pipe()
-        pipe.enroll("spk0", Pcm(fixture(2)[0][0][None], TARGET_SR))
-        rep = pipe.run(Demo3Source(d))
-        self.assertEqual(rep.segments, 1)
-        self.assertIn("upstream_utterance_skipped", rep.flags, rep.flags)
-
-
-# ---- 断句 / 库 ----------------------------------------------------------
-class TestSegmentsAndStore(unittest.TestCase):
-    def test_split_segments_cuts_long_and_drops_silence(self):
-        claims, _, mix = fixture(2)
-        sil = Pcm(np.zeros((1, int(1.5 * TARGET_SR)), np.float32), TARGET_SR)
-        long_mix = Pcm(np.concatenate([mix.samples, sil.samples], axis=1), TARGET_SR)
-        segs = split_segments(long_mix, max_ms=2000, min_ms=400)
-        self.assertGreater(len(segs), 1)
-        self.assertLessEqual(len(segs), 3)
-        self.assertTrue(all(s.duration_ms <= 2400 for s in segs))
-
-    def test_voiceprint_store_roundtrip_and_version_guard(self):
-        d = tempfile.mkdtemp()
-        claims = fixture(2)[0]
         store = VoiceprintStore(VP, STFT, d)
-        store.enroll("a", Pcm(claims[0][None], TARGET_SR))
+        store.enroll("a", Pcm(voice(110, 0.5)[None], TARGET_SR))
         store.save()
         again = VoiceprintStore(VP, STFT, d)
         again.load()
         self.assertTrue(np.allclose(again.records["a"].embedding,
                                     store.records["a"].embedding))
-        with self.assertRaises(ValueError):        # 后端换版必须拒绝加载
-            VoiceprintStore(_OtherBackend(), STFT, d).load()
+
+        class Other(StatsVoiceprint):
+            model_id = "other-model"
+
+        with self.assertRaises(ValueError):
+            VoiceprintStore(Other(), STFT, d).load()
+
+
+class TestPipeline(unittest.TestCase):
+    def test_matches_both_speakers_when_library_covers(self):
+        a, b, _, mix = fixture()
+        rep = pipe([("A", a), ("B", b)]).run(source(mix))
+        self.assertEqual({t.speaker_id for t in rep.tracks}, {"A", "B"})
+        self.assertEqual(rep.people, (2, 2), rep.explain())
+        self.assertNotIn("unexplained_present", rep.flags)
+
+    def test_missing_speaker_only_raises_upper_bound(self):
+        a, b, _, mix = fixture()
+        rep = pipe([("A", a)]).run(source(mix))
+        self.assertEqual(rep.n_low, 1)
+        self.assertEqual(rep.n_high, 2, rep.explain())
+        self.assertIn("unexplained_present", rep.flags)
+        self.assertEqual({t.speaker_id for t in rep.tracks}, {"A"})
+
+    def test_low_score_is_not_forced_to_an_identity(self):
+        a, b, c, mix = fixture()
+        rep = pipe([("A", a), ("C", c)]).run(source(mix))
+        self.assertEqual(rep.n_low, 1)
+        unknown = [t for t in rep.tracks if not t.known]
+        self.assertTrue(unknown, rep.explain())
+        self.assertLess(max(t.score for t in unknown), STATS_THRESHOLD)
+
+    def test_interval_never_contradicts_itself(self):
+        a, b, _, mix = fixture()
+        for enroll in ([], [("A", a)], [("A", a), ("B", b)]):
+            rep = pipe(enroll).run(source(mix, parts=2))
+            self.assertLessEqual(rep.n_low, rep.n_high, (enroll, rep.people))
+            self.assertTrue(rep.tracks and rep.wall_ms > 0)
+
+    def test_same_speaker_scores_stable_across_segments(self):
+        a, b, _, mix = fixture()
+        rep = pipe([("A", a), ("B", b)]).run(source(mix, parts=2))
+        for sid in ("A", "B"):
+            scores = [t.score for t in rep.tracks if t.speaker_id == sid]
+            self.assertTrue(scores, (sid, rep.explain()))
+            self.assertLess(max(scores) - min(scores), 0.10, (sid, scores))
+
+    def test_empty_store_reports_all_unknown(self):
+        _, _, _, mix = fixture()
+        rep = pipe().run(source(mix))
+        self.assertTrue(all(t.speaker_id is None for t in rep.tracks))
+        self.assertIn("empty_voiceprint_store", rep.flags)
+        self.assertIn("unexplained_present", rep.flags)
+
+    def test_rtf_and_timings_are_measured(self):
+        a, _, _, mix = fixture()
+        p = pipe([("A", a)])
+        p.warmup()
+        rep = p.run(source(mix))
+        self.assertTrue(rep.timings)
+        self.assertGreater(rep.wall_ms, 0)
+        self.assertLess(rep.rtf, 1.0, rep.timings)
+
+
+class TestSource(unittest.TestCase):
+    def _demo3(self, unusable: bool = False) -> tuple[str, np.ndarray]:
+        d = tempfile.mkdtemp()
+        sub = os.path.join(d, "spkA")
+        os.makedirs(sub)
+        mix = fixture()[3]
+        step = len(mix) // 2
+        lines = []
+        for i, (a, b) in enumerate([(0, step), (step, len(mix))]):
+            stem = "utt%06d_%d-%d_SILENCE" % (i + 1, a * 1000 // TARGET_SR,
+                                             b * 1000 // TARGET_SR)
+            save_wav(os.path.join(sub, stem + ".wav"),
+                     Pcm(mix[a:b][None], TARGET_SR))
+            rec = {"tag": "spkA", "utterance_id": i + 1, "sample_rate": TARGET_SR,
+                   "start_ms": a, "end_ms": b, "speech_span_ms": [64, 500],
+                   "files": {"full": os.path.join("spkA", stem + ".wav")}}
+            if unusable:
+                rec["suspect"] = True
+                rec["usable_for"] = {"asr": "empty"}
+            lines.append(json.dumps(rec, ensure_ascii=False))
+        with open(os.path.join(sub, "manifest.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n")
+            fh.write('{"utterance_id": 99, "files": {"full": "half\n')      # 半行要跳过
+        return d, mix
+
+    def test_manifest_parse_and_paths(self):
+        d, mix = self._demo3()
+        src = Demo3Source(d, tag="spkA")
+        utts = src.utterances()
+        self.assertEqual([u.index for u in utts], [1, 2])
+        self.assertAlmostEqual(src.read().duration_ms, 1000.0 * len(mix) / TARGET_SR, delta=2)
+        self.assertTrue(all(u.usable for u in utts))
+
+    def test_unusable_utterances_are_skipped_and_counted(self):
+        d, _ = self._demo3(unusable=True)
+        src = Demo3Source(d)
+        self.assertEqual(src.utterances(), [])
+        self.assertEqual(src.skipped_unusable, 2)
+        self.assertRaises(ValueError, src.read)
+
+    def test_pipeline_uses_upstream_utterances(self):
+        d, mix = self._demo3()
+        rep = pipe().run(Demo3Source(d))
+        self.assertEqual(rep.segments, 2, rep.segments)
+
+    def test_filename_fallback(self):
+        d = tempfile.mkdtemp()
+        save_wav(os.path.join(d, "utt000042_1200-4350_SILENCE.wav"),
+                 Pcm(fixture()[3][None], TARGET_SR))
+        u = Demo3Source(d).utterances()[0]
+        self.assertEqual((u.index, u.start_ms, u.end_ms), (42, 1200, 4350))
 
 
 if __name__ == "__main__":

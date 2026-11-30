@@ -20,6 +20,6 @@ docs/
 ├── voiceprint_pipeline_design.md    # 声纹链路（早期版本）
 ├── multi_speaker_pipeline_design.md # 多人对话链路 v1
 ├── multi_speaker_pipeline_requirements.md  # 需求与验收口径
-└── multi_speaker_pipeline_v2.md     # 多人对话链路 v2：数人 / 声纹驱动提取 / 残差开放集
-                                     #   → 实现见 com/robot/talker/（§13 为实测修正）
+└── multi_speaker_pipeline_v2.md     # 多人对话链路 v2（简版）：模板分离 / 声纹匹配 / 残差告警
+                                     #   → 实现见 com/robot/talker/readme.md
 ```

@@ -30,10 +30,11 @@
 ### online llm模型 api 
 
 ## 多人对话（交叉重叠语音）
-### 方案 docs/multi_speaker_pipeline_v2.md（数人 → 声纹驱动提取 → 残差开放集 → ASR）
-### 实现 com/robot/talker（声纹匹配 + 语音分离 + 盲源分离 + ASR，软件层）
+### 方案 docs/multi_speaker_pipeline_v2.md（简版：模板分离 → 声纹匹配 → 残差告警 → ASR）
+### 实现 com/robot/talker（已知声纹模板分离 + 余弦匹配 + 残差告警 + 逐轨 ASR，软件层）
 ### 输入 com/robot/segment demo3 的整句结果（manifest.jsonl + utt*.wav）
-### 人数只输出区间 [下界, 上界]，未知人只建会话级临时声纹，会话结束即删
+### 人数只输出区间 [下界, 上界]；未录入的人只告警「还有别人」，不建临时身份
+### 新增模型 CAM++（iic/speech_campplus_sv_zh-cn_16k-common）+ SenseVoiceSmall；VAD 复用 demo3
 
 
 

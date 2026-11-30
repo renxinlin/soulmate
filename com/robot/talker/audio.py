@@ -1,137 +1,130 @@
 # -*- coding: utf-8 -*-
-"""音频底座：WAV 读写、重采样、STFT/iSTFT、分离质量度量。
-
-只依赖 numpy / scipy / 标准库 wave，K11C(RK3566) 上纯 CPU 可跑。
-16 kHz 是硬前提：DOA 混叠、声纹模型、模板谱都按 16 kHz 标定。
-"""
-
+"""音频底座：16 kHz 单声道 Pcm、WAV 读写、STFT、能量断句。纯 numpy + scipy，无模型。"""
 from __future__ import annotations
 
 import wave
-from dataclasses import dataclass
 
 import numpy as np
 from scipy.signal import resample_poly
 
 TARGET_SR = 16000
+EPS = 1e-8
 
 
-@dataclass(frozen=True)
 class Pcm:
-    samples: np.ndarray  # (C, n) float32 in [-1, 1]；单通道时 C == 1
-    sample_rate: int
+    """(channels, n) float32、±1.0。整条链路只吃这一种形态。"""
+
+    def __init__(self, samples, sample_rate: int = TARGET_SR):
+        s = np.asarray(samples, dtype=np.float32)
+        self.samples = s[None, :] if s.ndim == 1 else s
+        self.sample_rate = int(sample_rate)
 
     @property
     def channels(self) -> int:
-        return self.samples.shape[0]
+        return int(self.samples.shape[0])
 
     @property
     def duration_ms(self) -> float:
         return 1000.0 * self.samples.shape[1] / self.sample_rate
 
     def mono(self) -> "Pcm":
-        """多通道取均值；仅用于「先下混再分离」的退化路径，阵列主路径不要用它。"""
         if self.channels == 1:
             return self
-        return Pcm(self.samples.mean(axis=0, keepdims=True).astype(np.float32), self.sample_rate)
+        return Pcm(self.samples.mean(axis=0, keepdims=True), self.sample_rate)
 
-    def resample(self, sr: int) -> "Pcm":
-        if sr == self.sample_rate:
+    def resample(self, sample_rate: int = TARGET_SR) -> "Pcm":
+        if sample_rate == self.sample_rate:
             return self
-        g = np.gcd(sr, self.sample_rate)
-        out = resample_poly(self.samples, sr // g, self.sample_rate // g, axis=1)
-        return Pcm(out.astype(np.float32), sr)
+        g = int(np.gcd(sample_rate, self.sample_rate))
+        y = resample_poly(self.samples, sample_rate // g, self.sample_rate // g, axis=1)
+        return Pcm(y, sample_rate)
 
     def trim_ms(self, start_ms: float, end_ms: float) -> "Pcm":
-        a = int(start_ms * self.sample_rate / 1000)
-        b = min(int(end_ms * self.sample_rate / 1000), self.samples.shape[1])
+        n = self.samples.shape[1]
+        a = int(max(start_ms, 0.0) * self.sample_rate / 1000.0)
+        b = int(min(end_ms, self.duration_ms) * self.sample_rate / 1000.0)
+        a, b = min(a, n - 1), max(min(b, n), a + 1)
         return Pcm(self.samples[:, a:b], self.sample_rate)
 
 
-def load_wav(path: str, target_sr: int = TARGET_SR) -> Pcm:
+def load_wav(path: str, sample_rate: int | None = None) -> Pcm:
     with wave.open(path, "rb") as w:
-        n_ch, width, sr, n_fr = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
-        raw = w.readframes(n_fr)
-    if width == 2:
-        data = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
-    elif width == 1:
-        data = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        ch, width, sr, n = w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes()
+        raw = w.readframes(n)
+    dtype = {1: np.uint8, 2: np.int16, 4: np.int32}.get(width)
+    if dtype is None:
+        raise ValueError("不支持的采样位宽：%d 字节（%s）" % (width, path))
+    x = np.frombuffer(raw, dtype=dtype).astype(np.float32)
+    if width == 1:
+        x = (x - 128.0) / 128.0
     else:
-        raise ValueError(f"仅支持 8/16 bit PCM：{path} 是 {width * 8} bit")
-    samples = data.reshape(-1, n_ch).T if n_ch > 1 else data.reshape(1, -1)
-    return Pcm(np.ascontiguousarray(samples, dtype=np.float32), sr).resample(target_sr)
+        x /= float(1 << (8 * width - 1))
+    pcm = Pcm(x.reshape(-1, ch).T, sr)
+    return pcm.resample(sample_rate) if sample_rate else pcm
 
 
 def save_wav(path: str, pcm: Pcm) -> None:
-    data = np.clip(pcm.samples, -1.0, 1.0)
+    x = np.clip(pcm.samples, -1.0, 1.0)
+    data = (x.T * 32767.0).astype("<i2")
     with wave.open(path, "wb") as w:
         w.setnchannels(pcm.channels)
         w.setsampwidth(2)
         w.setframerate(pcm.sample_rate)
-        w.writeframes((data.T.reshape(-1) * 32767.0).astype("<i2").tobytes())
+        w.writeframes(data.tobytes())
 
 
 class Stft:
-    """定长帧 + 重叠相加。RKNN 侧同理：帧长必须固定，不许动态 shape。"""
+    """幅度谱 / 复数谱 / 逆变换。窗长 32 ms、帧移 10 ms（16 kHz 下 512/160）。"""
 
-    def __init__(self, frame_ms: float = 32.0, hop_ms: float = 16.0, n_fft: int = 512):
-        self.frame = int(frame_ms * TARGET_SR / 1000)
-        self.hop = int(hop_ms * TARGET_SR / 1000)
-        self.n_fft = n_fft
-        self.win = np.hanning(self.frame + 1)[:-1].astype(np.float32)
-
-    def forward(self, y: np.ndarray) -> np.ndarray:
-        """(n,) -> (F, T) complex64"""
-        y = np.asarray(y, dtype=np.float32)
-        pad = self.frame if y.shape[0] < self.frame else 0
-        y = np.pad(y, (0, pad))
-        idx = np.arange(self.frame)[None, :] + self.hop * np.arange(
-            1 + (y.shape[0] - self.frame) // self.hop)[:, None]
-        frames = y[idx] * self.win
-        spec = np.fft.rfft(frames, n=self.n_fft, axis=1).T
-        return np.ascontiguousarray(spec, dtype=np.complex64)
-
-    def inverse(self, spec: np.ndarray, n_out: int) -> np.ndarray:
-        frames = np.fft.irfft(spec.T, n=self.n_fft, axis=1) * self.win
-        out = np.zeros(n_out + self.frame, dtype=np.float32)
-        for i, f in enumerate(frames):
-            out[i * self.hop: i * self.hop + self.frame] += f
-        denom = np.zeros_like(out)
-        for i in range(len(frames)):
-            denom[i * self.hop: i * self.hop + self.frame] += self.win ** 2
-        return out[:n_out] / np.maximum(denom[:n_out], 1e-8)
+    def __init__(self, n_fft: int = 512, hop: int = 160):
+        self.n_fft, self.hop = n_fft, hop
+        self.win = np.hanning(n_fft).astype(np.float32)
+        self.n_bins = n_fft // 2 + 1
 
     @property
-    def freqs(self) -> np.ndarray:
-        return np.fft.rfftfreq(self.n_fft, 1.0 / TARGET_SR)
+    def hop_ms(self) -> float:
+        return 1000.0 * self.hop / TARGET_SR
+
+    def forward(self, y: np.ndarray) -> np.ndarray:
+        """(n,) 波形 → (F, T) 复数谱。两端各补半窗，逆变换按同一位移还原。"""
+        pad = self.n_fft // 2
+        y = np.pad(np.asarray(y, np.float32), (pad, pad))
+        n = 1 + (len(y) - self.n_fft) // self.hop
+        idx = np.arange(self.n_fft)[None, :] + self.hop * np.arange(n)[:, None]
+        return np.fft.rfft(y[idx] * self.win, axis=1).T
+
+    def inverse(self, spec: np.ndarray, n_samples: int) -> np.ndarray:
+        """(F, T) 复数谱 → (n_samples,) 波形（按窗能量归一的重叠相加）。"""
+        frames = np.fft.irfft(spec.T, n=self.n_fft, axis=1) * self.win
+        total = self.n_fft + self.hop * (frames.shape[0] - 1)
+        out, wsum = np.zeros(total, np.float64), np.zeros(total, np.float64)
+        for i, fr in enumerate(frames):
+            a = i * self.hop
+            out[a:a + self.n_fft] += fr
+            wsum[a:a + self.n_fft] += self.win ** 2
+        out /= np.maximum(wsum, EPS)
+        pad = self.n_fft // 2
+        return out[pad:pad + n_samples].astype(np.float32)
 
 
-def mel_bank(n_bands: int, n_fft: int, fmax: float = 8000.0) -> np.ndarray:
-    """(n_bands, n_fft/2+1) mel 三角滤波器组（未归一，退化带自然变窄）。
-
-    声纹前端和分离的带域拟合共用这一张表：单通道分离要在「像人耳」的粗谱上判归属，
-    在 257 个细 bin 上拟合一路平均谱模板只会得到一堆谐波梳齿残差。
-    """
-    mel = np.linspace(0.0, 2595.0 * np.log10(1 + fmax / 700.0), n_bands + 2)
-    e = (700.0 * (10 ** (mel / 2595.0) - 1.0)) * n_fft / TARGET_SR
-    f = np.arange(n_fft // 2 + 1)[None, :]
-    l, c, r = e[:-2][:, None], e[1:-1][:, None], e[2:][:, None]
-    up = np.clip((f - l) / np.maximum(c - l, 1e-6), 0.0, 1.0)
-    dn = np.clip((r - f) / np.maximum(r - c, 1e-6), 0.0, 1.0)
-    return np.minimum(up, dn)
-
-
-def si_sdr(ref: np.ndarray, est: np.ndarray) -> float:
-    """尺度不变信噪比（dB）。分离质量的标准度量，SI-SDRi = 分离后 − 混合基线。"""
-    n = min(ref.shape[0], est.shape[0])
-    ref, est = ref[-n:], est[-n:]
-    ref = ref - ref.mean()
-    est = est - est.mean()
-    s = np.dot(est, ref) / max(np.dot(ref, ref), 1e-12) * ref
-    noise = est - s
-    return float(10 * np.log10(max(np.dot(s, s), 1e-12) / max(np.dot(noise, noise), 1e-12)))
-
-
-def energy_activity(mask: np.ndarray, threshold: float = 0.35) -> np.ndarray:
-    """谱掩码 (F, T) -> 逐帧 0/1 活动，用于活动线与 ASR 送帧裁剪。"""
-    return (mask.mean(axis=0) > threshold).astype(np.uint8)
+def energy_spans(pcm: Pcm, hop_ms: float = 10.0, rel: float = 0.25,
+                 min_ms: float = 300.0, gap_ms: float = 200.0,
+                 pad_ms: float = 100.0) -> list[tuple[float, float]]:
+    """按短时能量取语音区间 (start_ms, end_ms)；全静音时返回整段（宁可多算不可漏算）。"""
+    y = pcm.samples[0]
+    hop = max(int(hop_ms * pcm.sample_rate / 1000.0), 1)
+    n = len(y) // hop
+    if n < 4:
+        return [(0.0, pcm.duration_ms)]
+    e = np.sqrt((y[:n * hop].reshape(n, hop) ** 2).mean(1) + EPS)
+    on = e > rel * float(np.percentile(e, 95))
+    edge = np.flatnonzero(np.diff(np.concatenate(([0], on.astype(np.int8), [0]))))
+    spans: list[list[float]] = []
+    for a, b in zip(edge[::2], edge[1::2]):
+        if spans and a * hop_ms - spans[-1][1] <= gap_ms:
+            spans[-1][1] = b * hop_ms
+        else:
+            spans.append([a * hop_ms, b * hop_ms])
+    spans = [s for s in spans if s[1] - s[0] >= min_ms] or [[0.0, pcm.duration_ms]]
+    dur = pcm.duration_ms
+    return [(max(s[0] - pad_ms, 0.0), min(s[1] + pad_ms, dur)) for s in spans]

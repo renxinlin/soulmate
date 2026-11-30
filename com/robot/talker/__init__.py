@@ -1,59 +1,34 @@
 # -*- coding: utf-8 -*-
-"""已知声纹驱动的多人重叠语音分离 + 开放集识别 + ASR（软件层）。
+"""已知声纹驱动的多人重叠语音分离 + 残差告警 + ASR（软件层，简版）。
 
-设计文档：``docs/multi_speaker_pipeline_v2.md``（实测修正见 §13）
+设计文档：``docs/multi_speaker_pipeline_v2.md``
 
 对外主要接口::
 
     from com.robot.talker import TalkerConfig, TalkerPipeline, Demo3Source
 
-    cfg = TalkerConfig(vp_backend="campplus", vp_model="iic/speech_campplus_sv_zh-cn_16k-common",
-                       asr_backend="funasr", store_path="/data/voices", dump_dir="/tmp/talker")
-    pipe = TalkerPipeline(cfg)
-    for sid, wav in enrolled:                       # ① 录入：每人一段干净语音
-        pipe.enroll(sid, WavFileSource(wav))
-    pipe.warmup()                                   # ② 预热：首帧含建图，板上差一个数量级
-    rep = pipe.run(Demo3Source("/data/utt-out"))    # ③ 一段已知多人交叉重叠的音频
-    print(rep.explain())                            # 人数区间 + 每路身份 + 红旗 + RTF
-    print(rep.tracks[0].text)                       # 分轨转写（可转写 ≠ 可指代，见 INV-07）
-    pipe.reclaim()                                  # ④ 会话收尾：临时声纹全部删除
+    pipe = TalkerPipeline(TalkerConfig(store_path="/data/voices"))
+    pipe.enroll("zhangsan", WavFileSource("/data/zs.wav"))
+    pipe.warmup()
+    rep = pipe.run(Demo3Source("/data/utt-out", trim=True))
+    print(rep.explain())        # 人数区间 [已确认, 已确认+1]、每路身份、未解释残差、RTF
+    print(rep.tracks[0].text)   # 分轨转写
 
-分层：``source`` 输入 → ``voiceprint`` 录入 → ``separate`` 提取/盲源 → ``matcher`` 贴身份
-→ ``pipeline`` 编排 → ``asr`` 转写。每层只依赖接口（``ISource`` / ``ISeparator`` /
-``IVoiceprintBackend`` / ``IAsrBackend``），换真模型不动上层。
+流程：录入 CAM++ 声纹 + 谱模板 → 模板当固定字典分离 → 余弦匹配 → 未解释残差告警 → 逐轨
+SenseVoice 转写。认不出的人只报警、不建临时身份；没装 funasr 时用 ``vp=stats, asr=null``
+跑链路自检。
 """
 from __future__ import annotations
 
-from .asr import (
-    AsrResult,
-    FunAsrBackend,
-    IAsrBackend,
-    NullAsrBackend,
-    OnnxAsrBackend,
-    clip_by_activity,
-)
-from .audio import Pcm, Stft, TARGET_SR, load_wav, mel_bank, save_wav, si_sdr
-from .matcher import Match, MatcherConfig, SpeakerMatcher, TemporaryRegistry
-from .pipeline import TalkerConfig, TalkerPipeline, TalkerReport, Track, split_segments
-from .separate import (
-    ISeparator,
-    NmfSeparator,
-    OnnxTargetExtractor,
-    PassthroughSeparator,
-    SeparatedSource,
-)
-from .source import (
-    Demo3Source,
-    Demo3Utterance,
-    ISource,
-    PcmSource,
-    WavDirSource,
-    WavFileSource,
-)
+from .asr import AsrResult, IAsrBackend, NullAsrBackend, SenseVoiceBackend
+from .audio import TARGET_SR, Pcm, Stft, energy_spans, load_wav, save_wav
+from .pipeline import TalkerConfig, TalkerPipeline, TalkerReport, TrackResult
+from .separate import TemplateSeparator, Track
+from .source import Demo3Source, ISource, PcmSource, Utterance, WavFileSource
 from .voiceprint import (
+    CAMPLUS,
     CamPlusBackend,
     IVoiceprintBackend,
-    OnnxVoiceprintBackend,
     SpeakerRecord,
     SpectralTemplate,
     StatsVoiceprint,
@@ -62,26 +37,16 @@ from .voiceprint import (
 
 __all__ = [
     "AsrResult",
+    "CAMPLUS",
     "CamPlusBackend",
     "Demo3Source",
-    "Demo3Utterance",
-    "FunAsrBackend",
     "IAsrBackend",
-    "ISeparator",
     "ISource",
     "IVoiceprintBackend",
-    "Match",
-    "MatcherConfig",
-    "NmfSeparator",
     "NullAsrBackend",
-    "OnnxAsrBackend",
-    "OnnxTargetExtractor",
-    "OnnxVoiceprintBackend",
-    "PassthroughSeparator",
     "Pcm",
     "PcmSource",
-    "SeparatedSource",
-    "SpeakerMatcher",
+    "SenseVoiceBackend",
     "SpeakerRecord",
     "SpectralTemplate",
     "StatsVoiceprint",
@@ -90,15 +55,13 @@ __all__ = [
     "TalkerConfig",
     "TalkerPipeline",
     "TalkerReport",
-    "TemporaryRegistry",
+    "TemplateSeparator",
     "Track",
+    "TrackResult",
+    "Utterance",
     "VoiceprintStore",
-    "WavDirSource",
     "WavFileSource",
-    "clip_by_activity",
+    "energy_spans",
     "load_wav",
-    "mel_bank",
     "save_wav",
-    "si_sdr",
-    "split_segments",
 ]
