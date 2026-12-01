@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """分段模块数据结构（DTO）。
 
-对应设计文档 §3.2。与 ``docs/speaker_pipeline_design.md`` 中的 ``AudioFrame`` /
-``AudioSegment`` 保持字段命名一致，便于后续复用（文档 §7-G17）。
+对应设计文档 §3.2。``AudioFrame`` / ``AudioSegment`` 的字段命名与前端采集/分段侧保持
+一致，便于后续复用。
 """
 from __future__ import annotations
 
