@@ -16,5 +16,6 @@ docs/
 ├── emotion/                         # 情感模块设计（待补充）
 ├── memory/                          # 记忆模块设计（待补充）
 ├── models/                          # 模型模块设计（待补充）
+├── dual_frontend_audio_architecture.md # 双前端音频架构（阵列分离 + 单通道 AI 分离）
 └── segment_pipeline_design.md       # 实时语音分段（com/robot/segment）
 ```
